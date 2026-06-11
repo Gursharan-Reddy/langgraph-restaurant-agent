@@ -1,10 +1,9 @@
 import os
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, List, Optional
 from dotenv import load_dotenv
 
-# Bulletproof path loading for your .env file
 env_path = Path(__file__).parent / '.env'
 load_dotenv(dotenv_path=env_path)
 
@@ -14,86 +13,119 @@ from langgraph.graph.message import add_messages
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import SystemMessage, HumanMessage
 
-# 1. Define the Restaurant Menu in Indian Rupees (₹)
-MENU = {
-    "Burgers": {"Classic Cheesy": 149.00, "Spicy Crispy Chicken": 189.00, "Vegan Deluxe": 219.00},
-    "Sides": {"French Fries": 89.00, "Onion Rings": 119.00},
-    "Drinks": {"Craft Cola": 59.00, "Iced Green Tea": 79.00, "Mineral Water": 29.00}
+MENU_DB = {
+    "Burgers": {
+        "Classic Cheesy": {"price": 149.00, "tags": ["dairy", "gluten"]},
+        "Spicy Crispy Chicken": {"price": 189.00, "tags": ["chicken", "gluten"]},
+        "Vegan Deluxe": {"price": 219.00, "tags": ["vegan", "plant-based"]}
+    },
+    "Sides": {
+        "French Fries": {"price": 89.00, "tags": ["vegan", "gluten-free"]},
+        "Onion Rings": {"price": 119.00, "tags": ["vegan", "gluten"]}
+    },
+    "Drinks": {
+        "Craft Cola": {"price": 59.00, "tags": ["vegan", "sugar", "gluten-free"]},
+        "Iced Green Tea": {"price": 79.00, "tags": ["vegan", "sugar-free", "gluten-free"]},
+        "Mineral Water": {"price": 29.00, "tags": ["vegan", "sugar-free", "gluten-free"]}
+    }
 }
 
-# Format menu for the prompt with the ₹ symbol
-menu_str = ""
-for category, items in MENU.items():
-    menu_str += f"\n--- {category} ---\n"
-    for item, price in items.items():
-        menu_str += f"- {item}: ₹{price:.2f}\n"
-
-# 2. Define the Graph State
 class State(TypedDict):
-    # add_messages appends new messages to the history instead of overwriting them
     messages: Annotated[list, add_messages]
+    max_budget: Optional[float]
+    allergies: List[str]
 
-# 3. Initialize the Gemini Model with Environment Check
 if not os.environ.get("GOOGLE_API_KEY"):
     print("Error: GOOGLE_API_KEY environment variable not set.")
-    print(f"Looked for your .env file at: {env_path.resolve()}")
     sys.exit(1)
 
 llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", temperature=0.2)
 
-# 4. Define the Node (The Agent's logic)
+def generate_filtered_menu(max_budget: Optional[float], allergies: List[str]) -> str:
+    filtered_str = ""
+    for category, items in MENU_DB.items():
+        category_has_items = False
+        category_str = f"\n--- {category} ---\n"
+        
+        for item, info in items.items():
+            if max_budget and info["price"] > max_budget:
+                continue
+            
+            if any(allergy.lower() in info["tags"] for allergy in allergies):
+                continue
+            
+            category_str += f"- {item}: ₹{info['price']:.2f}\n"
+            category_has_items = True
+            
+        if category_has_items:
+            filtered_str += category_str
+            
+    return filtered_str if filtered_str else "\n(No items match your budget or dietary constraints.)\n"
+
+
 def chatbot_node(state: State):
-    # This updated system prompt completely restricts the model to Indian Rupees and 5% GST
+    current_max_budget = state.get("max_budget")
+    current_allergies = state.get("allergies", [])
+    
+    dynamic_menu = generate_filtered_menu(current_max_budget, current_allergies)
+    
     system_prompt = SystemMessage(content=f"""
     You are an elite, friendly automated order-taking assistant for "The Byte Bistro".
     Your goal is to help customers order items from our menu.
     
-    Here is our official Menu:
-    {menu_str}
+    Here is the CURRENT tailored Menu for this customer:
+    {dynamic_menu}
+    
+    Current Customer Constraints Tracker:
+    - Maximum Budget Allowed: {f'₹{current_max_budget}' if current_max_budget else 'No Limit'}
+    - Avoid Items Containing: {', '.join(current_allergies) if current_allergies else 'None'}
     
     Guidelines:
     1. Greeting: Welcome them warmly.
-    2. Ordering: If they order an item not on the menu, politely inform them we don't have it and suggest a close alternative.
-    3. Clarification: Confirm sizes or specific items if ambiguous.
-    4. Current Order: Keep track of items they are adding. 
-    5. Finalizing: When they indicate they are done ordering, explicitly list all items ordered. You MUST calculate the exact total price in Indian Rupees (₹), add exactly 5% GST (not 8% tax), and use the ₹ symbol for all amounts. Absolutely do not use the dollar ($) symbol.
-    
-    Be concise, helpful, and professional. Treat the message history as your source of truth for the order.
+    2. Context Awareness: If the user says they have a certain amount of money (e.g., ₹150) or an allergy (e.g., dairy), explicitly acknowledge it, reassure them that you are adjusting the menu, and offer matching recommendations.
+    3. Ordering: Suggest items strictly from the tailored menu above. Do not offer items hidden due to budget or allergy restrictions.
+    4. Finalizing: Explicitly list all items ordered, calculate the exact total price (add 5% GST), and thank them using the ₹ symbol.
     """)
     
-    # Inject the system prompt at the beginning of the message history context
     full_messages = [system_prompt] + state["messages"]
     response = llm.invoke(full_messages)
     
-    return {"messages": [response]}
+    latest_user_msg = state["messages"][-1].content.lower() if state["messages"] else ""
+    
+    state_updates = {"messages": [response]}
+    
+    if "only have" in latest_user_msg or "budget of" in latest_user_msg:
+        words = latest_user_msg.split()
+        for word in words:
+            clean_word = "".join(filter(str.isdigit, word))
+            if clean_word:
+                state_updates["max_budget"] = float(clean_word)
+                
+    if "allergy" in latest_user_msg or "allergic to" in latest_user_msg:
+        if "dairy" in latest_user_msg:
+            current_allergies.append("dairy")
+        if "gluten" in latest_user_msg:
+            current_allergies.append("gluten")
+        state_updates["allergies"] = list(set(current_allergies))
 
-# 5. Build the LangGraph Workflow
+    return state_updates
+
 graph_builder = StateGraph(State)
-
-# Add our single conversational node
 graph_builder.add_node("chatbot", chatbot_node)
-
-# Define edge flow: START -> chatbot -> END
 graph_builder.add_edge(START, "chatbot")
 graph_builder.add_edge("chatbot", END)
-
-# Compile the graph
 graph = graph_builder.compile()
 
-# 6. Terminal Simulation Loop
 def run_restaurant_bot():
     print("=" * 50)
-    print("Welcome to The Byte Bistro Terminal Agent!")
-    print("Type 'quit', 'exit', or 'bye' to end the session.")
+    print("Welcome to the Advanced Smart Bistro Agent!")
+    print("Try saying: 'I only have ₹100' or 'I have a dairy allergy'")
     print("=" * 50)
     
-    # Initialize the graph state dictionary with an empty message list
-    state = {"messages": []}
+    state = {"messages": [], "max_budget": None, "allergies": []}
     
-    # Initial warm greeting from the bot
     initial_greet = graph.invoke({"messages": [HumanMessage(content="Hello!")]})
     print(f"\nAgent: {initial_greet['messages'][-1].content}\n")
-    # Sync the initial state history
     state["messages"] = initial_greet["messages"]
 
     while True:
@@ -105,18 +137,21 @@ def run_restaurant_bot():
         if not user_input.strip():
             continue
 
-        # Append user message to current state history
         state["messages"].append(HumanMessage(content=user_input))
-        
-        # Invoke the graph with the updated state
         output = graph.invoke(state)
         
-        # Extract the latest response from the model
+        if "max_budget" in output:
+            state["max_budget"] = output["max_budget"]
+        if "allergies" in output:
+            state["allergies"] = output["allergies"]
+            
         agent_response = output["messages"][-1].content
         print(f"\nAgent: {agent_response}\n")
-        
-        # Update the master state with the new message history
         state["messages"] = output["messages"]
+
+        if "Total:" in agent_response or "Thank you for ordering" in agent_response:
+            print("--- [System: Previous order finalized. Starting a fresh session for the next customer...] ---\n")
+            state = {"messages": [], "max_budget": None, "allergies": []}
 
 if __name__ == "__main__":
     run_restaurant_bot()
